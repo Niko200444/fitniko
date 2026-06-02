@@ -1565,6 +1565,8 @@ function renderAll() {
 function getFormData() {
   const height = toNumber(document.getElementById("height").value) || state.height;
   state.height = height;
+  const rowNote = document.getElementById("rowNote");
+  const rowTags = document.getElementById("rowTags");
   const row = {
     id: document.getElementById("editId").value || "manual-" + cryptoRandom(),
     date: document.getElementById("date").value,
@@ -1578,8 +1580,8 @@ function getFormData() {
     bodyAge: toNumber(document.getElementById("bodyAge").value),
     waist: toNumber(document.getElementById("waist").value),
     sourceNote: "",
-    note: document.getElementById("rowNote").value,
-    tags: normalizeTags(document.getElementById("rowTags").value)
+    note: rowNote?.value || "",
+    tags: normalizeTags(rowTags?.value || "")
   };
   return enrich(sanitizeRow(row), height);
 }
@@ -1615,8 +1617,10 @@ function editRow(id) {
     const el = document.getElementById(key);
     if (el) el.value = row[key] ?? "";
   });
-  document.getElementById("rowNote").value = row.note || "";
-  document.getElementById("rowTags").value = (row.tags || []).join(", ");
+  const rowNote = document.getElementById("rowNote");
+  const rowTags = document.getElementById("rowTags");
+  if (rowNote) rowNote.value = row.note || "";
+  if (rowTags) rowTags.value = (row.tags || []).join(", ");
   document.getElementById("height").value = round(state.height, 2);
   document.querySelector("#entryForm .primary").textContent = "Dəyişikliyi saxla";
   window.scrollTo({ top: document.getElementById("entryForm").getBoundingClientRect().top + window.scrollY - 90, behavior: "smooth" });
@@ -1732,6 +1736,12 @@ function wireCloudEvents() {
 }
 
 function wireEvents() {
+  const on = (id, eventName, handler) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener(eventName, handler);
+    return el;
+  };
+
   document.getElementById("entryForm").addEventListener("submit", event => {
     event.preventDefault();
     const row = getFormData();
@@ -1747,14 +1757,14 @@ function wireEvents() {
     renderAll();
   });
 
-  document.getElementById("clearForm").addEventListener("click", resetForm);
-  document.getElementById("saveEvent").addEventListener("click", saveEventFromInputs);
-  document.getElementById("clearEventForm").addEventListener("click", resetEventForm);
-  document.getElementById("saveTargets").addEventListener("click", saveTargetsFromInputs);
-  document.getElementById("clearTargets").addEventListener("click", clearTargets);
-  document.getElementById("generateReport").addEventListener("click", generateReport);
-  document.getElementById("reportPeriod").addEventListener("change", toggleReportCustomRange);
-  document.getElementById("resetData").addEventListener("click", () => {
+  on("clearForm", "click", resetForm);
+  on("saveEvent", "click", saveEventFromInputs);
+  on("clearEventForm", "click", resetEventForm);
+  on("saveTargets", "click", saveTargetsFromInputs);
+  on("clearTargets", "click", clearTargets);
+  on("generateReport", "click", generateReport);
+  on("reportPeriod", "change", toggleReportCustomRange);
+  on("resetData", "click", () => {
     if (!confirm("Bu cihazdakı lokal dashboard datası sıfırlansın? Cloud datası silinməyəcək.")) return;
     backupCurrentState("before-empty-reset");
     clearLocalDashboardCache();
