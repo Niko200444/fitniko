@@ -101,7 +101,7 @@ function todayLocalIso() {
 }
 
 const VALID_SESSIONS = ["Səhər", "Axşam", "Qeyd edilməyib"];
-const DEFAULT_TABLE_COLUMNS = ["date","session","kg","bodyFat","bmi","visceralFat","fatMass","muscleMass","ffm","ffmi","waist","bmiStatus","fatStatus","actions"];
+const DEFAULT_TABLE_COLUMNS = ["date","session","kg","bodyFat","bmi","visceralFat","fatMass","muscleMass","ffm","ffmi","waist","bmiStatus","fatStatus","notes","actions"];
 const TABLE_COLUMNS = [
   { key: "date", label: "Tarix", sortable: true },
   { key: "session", label: "Vaxt", sortable: true },
@@ -116,6 +116,7 @@ const TABLE_COLUMNS = [
   { key: "waist", label: "Bel", metric: "waist", sortable: true },
   { key: "bmiStatus", label: "BMI statusu", sortable: false },
   { key: "fatStatus", label: "Yağ statusu", sortable: false },
+  { key: "notes", label: "Qeyd / tag", sortable: false },
   { key: "actions", label: "Əməliyyat", sortable: false, locked: true }
 ];
 const NUMERIC_FIELDS = [
@@ -144,6 +145,16 @@ function sanitizeSession(value) {
   return VALID_SESSIONS.includes(text) ? text : "Qeyd edilməyib";
 }
 
+function normalizeTags(value, maxItems = 8) {
+  const raw = Array.isArray(value)
+    ? value
+    : String(value ?? "").split(/[,;#]/);
+  return Array.from(new Set(raw
+    .map(item => sanitizeText(item, 28).toLocaleLowerCase("az-AZ"))
+    .filter(Boolean)))
+    .slice(0, maxItems);
+}
+
 function sanitizeRow(row) {
   const source = row && typeof row === "object" ? row : {};
   const clean = {
@@ -151,7 +162,9 @@ function sanitizeRow(row) {
     date: sanitizeDate(source.date),
     session: sanitizeSession(source.session),
     rawSession: sanitizeText(source.rawSession, 24),
-    sourceNote: sanitizeText(source.sourceNote, 240)
+    sourceNote: sanitizeText(source.sourceNote, 240),
+    note: sanitizeText(source.note, 420),
+    tags: normalizeTags(source.tags)
   };
   NUMERIC_FIELDS.forEach(key => {
     const value = toNumber(source[key]);

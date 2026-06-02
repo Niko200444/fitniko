@@ -9,7 +9,7 @@
 const STORAGE_KEY = "medical-health-dashboard-v2";
 const STORAGE_BACKUP_KEY = `${STORAGE_KEY}:backup`;
 const STORAGE_SIGNATURE_KEY = `${STORAGE_KEY}:signature`;
-const STORAGE_VERSION = 6;
+const STORAGE_VERSION = 7;
 let suppressCloudSync = false;
 
 function safeStorageGet(key) {
@@ -48,6 +48,28 @@ function normalizeTargets(value) {
   };
 }
 
+function normalizeEvents(value) {
+  if (!Array.isArray(value)) return [];
+  const allowedTypes = new Set(["diet", "training", "illness", "travel", "medication", "other"]);
+  return value
+    .map(item => {
+      const source = item && typeof item === "object" ? item : {};
+      const date = sanitizeDate(source.date);
+      if (!date) return null;
+      const type = allowedTypes.has(source.type) ? source.type : "other";
+      return {
+        id: sanitizeText(source.id, 90) || "event-" + cryptoRandom(),
+        date,
+        type,
+        title: sanitizeText(source.title, 80) || "Qeyd",
+        note: sanitizeText(source.note, 360)
+      };
+    })
+    .filter(Boolean)
+    .sort((a, b) => a.date.localeCompare(b.date) || a.title.localeCompare(b.title, "az"))
+    .slice(0, 300);
+}
+
 function migrateStoredState(parsed) {
   const legacyArray = Array.isArray(parsed);
   const payload = legacyArray ? { version: 1, data: parsed } : { ...(parsed || {}) };
@@ -64,6 +86,12 @@ function migrateStoredState(parsed) {
   }
   if (version < 6) {
     payload.targets = normalizeTargets(payload.targets);
+  }
+  if (version < 7) {
+    payload.events = normalizeEvents(payload.events);
+    payload.data = Array.isArray(payload.data)
+      ? payload.data.map(row => ({ ...row, tags: normalizeTags(row?.tags), note: sanitizeText(row?.note, 420) }))
+      : [];
   }
 
   payload.version = STORAGE_VERSION;
@@ -91,7 +119,7 @@ function validateStoredStateShape(payload) {
 
   const cleanRows = rows
     .map(sanitizeRow)
-    .filter(row => row.date && row.kg !== null);
+    .filter(row => row.date && toNumber(row.kg) !== null);
 
   const height = normalizeHeight(payload.height, estimateHeightFromData(cleanRows));
   return {
@@ -101,7 +129,8 @@ function validateStoredStateShape(payload) {
     profile: normalizeProfile(payload.profile),
     trendMode: payload.trendMode === "raw" ? "raw" : "enhanced",
     ignoredQuality: normalizeIgnoredQuality(payload.ignoredQuality),
-    targets: normalizeTargets(payload.targets)
+    targets: normalizeTargets(payload.targets),
+    events: normalizeEvents(payload.events)
   };
 }
 
@@ -114,7 +143,8 @@ function stateSnapshot() {
     profile: normalizeProfile(state.profile),
     trendMode: state.trendMode === "raw" ? "raw" : "enhanced",
     ignoredQuality: normalizeIgnoredQuality(state.ignoredQuality),
-    targets: normalizeTargets(state.targets)
+    targets: normalizeTargets(state.targets),
+    events: normalizeEvents(state.events)
   };
 }
 
@@ -125,7 +155,8 @@ function stateSignature(snapshot) {
     profile: snapshot.profile,
     trendMode: snapshot.trendMode,
     ignoredQuality: snapshot.ignoredQuality,
-    targets: snapshot.targets
+    targets: snapshot.targets,
+    events: snapshot.events
   });
 }
 
@@ -198,6 +229,7 @@ function applyLoadedState(loaded) {
   state.trendMode = loaded.trendMode;
   state.ignoredQuality = normalizeIgnoredQuality(loaded.ignoredQuality);
   state.targets = normalizeTargets(loaded.targets);
+  state.events = normalizeEvents(loaded.events);
 }
 
 function loadData() {
@@ -214,6 +246,7 @@ function loadData() {
     state.profile = normalizeProfile(state.profile);
     state.ignoredQuality = [];
     state.targets = normalizeTargets(state.targets);
+    state.events = [];
   }
   state.data = state.data.map(r => enrich(r, state.height));
   document.getElementById("height").value = round(state.height, 2);

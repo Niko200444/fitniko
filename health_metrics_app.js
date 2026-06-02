@@ -17,6 +17,7 @@ const state = {
   height: null,
   ignoredQuality: [],
   targets: { kg: null, bodyFatMin: null, bodyFatMax: null, waist: null },
+  events: [],
   lastReport: null,
   heatmapDraftStart: null,
   heatmapYear: 2026,
@@ -27,7 +28,7 @@ const state = {
     anomalyOnly: false,
     sortKey: "date",
     sortDir: "desc",
-    visibleColumns: ["date","session","kg","bodyFat","bmi","visceralFat","fatMass","muscleMass","ffm","ffmi","waist","bmiStatus","fatStatus","actions"]
+    visibleColumns: ["date","session","kg","bodyFat","bmi","visceralFat","fatMass","muscleMass","ffm","ffmi","waist","bmiStatus","fatStatus","notes","actions"]
   }
 };
 
@@ -62,6 +63,7 @@ function getTableData() {
     const haystack = [
       fullDate(r.date), r.session, r.kg, r.bodyFat, r.bmi, r.visceralFat, r.fatMass,
       r.muscleMass, r.ffm, r.ffmi, r.waist, bstat.label, fstat.label,
+      r.note, ...(r.tags || []),
       ...rowFlags.map(flag => flag.text)
     ].join(" ").toLocaleLowerCase("az-AZ");
     return haystack.includes(query);
@@ -209,6 +211,109 @@ function renderMetricSelect() {
     `<option value="${key}">${cfg.label} ${cfg.unit ? "— " + cfg.unit : ""}</option>`
   ).join("");
   select.value = state.metric;
+}
+
+const EVENT_TYPES = {
+  diet: { label: "Diet", color: "#4f9f9a" },
+  training: { label: "Məşq", color: "#49ad82" },
+  illness: { label: "Xəstəlik", color: "#e46b6b" },
+  travel: { label: "Travel", color: "#5d8ee6" },
+  medication: { label: "Medication", color: "#8d7ae6" },
+  other: { label: "Digər", color: "#708398" }
+};
+
+function eventTypeMeta(type) {
+  return EVENT_TYPES[type] || EVENT_TYPES.other;
+}
+
+function chartEventsInRange(minX, maxX) {
+  return normalizeEvents(state.events)
+    .map(event => ({ ...event, x: dateMs(event.date) }))
+    .filter(event => Number.isFinite(event.x) && event.x >= minX && event.x <= maxX);
+}
+
+function resetEventForm() {
+  const editId = document.getElementById("eventEditId");
+  if (!editId) return;
+  editId.value = "";
+  document.getElementById("eventDate").value = todayLocalIso();
+  document.getElementById("eventType").value = "diet";
+  document.getElementById("eventTitle").value = "";
+  document.getElementById("eventNote").value = "";
+  document.getElementById("saveEvent").textContent = "Marker saxla";
+}
+
+function saveEventFromInputs() {
+  const draft = normalizeEvents([{
+    id: document.getElementById("eventEditId").value || "event-" + cryptoRandom(),
+    date: document.getElementById("eventDate").value,
+    type: document.getElementById("eventType").value,
+    title: document.getElementById("eventTitle").value,
+    note: document.getElementById("eventNote").value
+  }])[0];
+  if (!draft) {
+    showToast("Marker üçün tarix mütləqdir");
+    return;
+  }
+  const idx = state.events.findIndex(item => item.id === draft.id);
+  if (idx >= 0) state.events[idx] = draft;
+  else state.events.push(draft);
+  state.events = normalizeEvents(state.events);
+  resetEventForm();
+  showToast("Event marker saxlanıldı");
+  renderAll();
+}
+
+function editEvent(id) {
+  const event = normalizeEvents(state.events).find(item => item.id === id);
+  if (!event) return;
+  document.getElementById("eventEditId").value = event.id;
+  document.getElementById("eventDate").value = event.date;
+  document.getElementById("eventType").value = event.type;
+  document.getElementById("eventTitle").value = event.title;
+  document.getElementById("eventNote").value = event.note || "";
+  document.getElementById("saveEvent").textContent = "Dəyişikliyi saxla";
+  document.querySelector(".annotation-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function deleteEvent(id) {
+  const event = state.events.find(item => item.id === id);
+  if (!event) return;
+  if (!confirm(`${fullDate(event.date)} tarixli marker silinsin?`)) return;
+  state.events = state.events.filter(item => item.id !== id);
+  showToast("Event marker silindi");
+  renderAll();
+}
+
+function renderEvents() {
+  const events = normalizeEvents(state.events);
+  state.events = events;
+  const pill = document.getElementById("eventCountPill");
+  const list = document.getElementById("eventList");
+  if (!pill || !list) return;
+  pill.textContent = `${events.length} qeyd`;
+  if (!events.length) {
+    list.innerHTML = `<p class="small muted">Tarixə annotation əlavə et; qrafiklərdə marker kimi görünəcək.</p>`;
+    return;
+  }
+  list.innerHTML = events.slice().reverse().slice(0, 8).map(event => {
+    const meta = eventTypeMeta(event.type);
+    return `
+      <div class="event-item" style="--event-color:${meta.color}">
+        <div>
+          <span class="event-type">${escapeHtml(meta.label)}</span>
+          <b>${escapeHtml(event.title)}</b>
+          <small>${fullDate(event.date)}${event.note ? " · " + escapeHtml(event.note) : ""}</small>
+        </div>
+        <div class="event-actions">
+          <button type="button" data-event-edit="${escapeAttr(event.id)}">Edit</button>
+          <button type="button" class="danger" data-event-delete="${escapeAttr(event.id)}">Sil</button>
+        </div>
+      </div>
+    `;
+  }).join("");
+  list.querySelectorAll("[data-event-edit]").forEach(btn => btn.addEventListener("click", () => editEvent(btn.dataset.eventEdit)));
+  list.querySelectorAll("[data-event-delete]").forEach(btn => btn.addEventListener("click", () => deleteEvent(btn.dataset.eventDelete)));
 }
 
 function renderSparkline(data, key) {
@@ -373,6 +478,19 @@ function lineChart(elId, series, options = {}) {
     `).join("");
   }).join("");
 
+  const eventMarkers = chartEventsInRange(minX, maxX).map(event => {
+    const meta = eventTypeMeta(event.type);
+    const x = xScale(event.x);
+    return `
+      <g class="event-marker">
+        <line x1="${x}" y1="${margin.top}" x2="${x}" y2="${height - margin.bottom}" stroke="${meta.color}"></line>
+        <circle cx="${x}" cy="${margin.top + 6}" r="5" fill="${meta.color}" stroke="#fff" stroke-width="2"></circle>
+        <text x="${x + 7}" y="${margin.top + 12}" fill="${meta.color}">${escapeHtml(event.title)}</text>
+        <title>${fullDate(event.date)} — ${escapeHtml(meta.label)}: ${escapeHtml(event.title)}${event.note ? " · " + escapeHtml(event.note) : ""}</title>
+      </g>
+    `;
+  }).join("");
+
   const enhanced = options.enhanced && state.trendMode !== "raw";
   const lines = pointsBySeries.map(s => {
     const d = s.points.map((p, idx) => `${idx === 0 ? "M" : "L"} ${xScale(p.x)} ${yScale(p.y)}`).join(" ");
@@ -420,6 +538,7 @@ function lineChart(elId, series, options = {}) {
     ${grid}
     <line x1="${margin.left}" y1="${height - margin.bottom}" x2="${width-margin.right}" y2="${height - margin.bottom}" stroke="rgba(23,50,77,.12)" />
     <line x1="${margin.left}" y1="${margin.top}" x2="${margin.left}" y2="${height-margin.bottom}" stroke="rgba(23,50,77,.12)" />
+    ${eventMarkers}
     ${lines}
     ${annotationMarkers}
     ${xLabels}
@@ -665,6 +784,108 @@ function renderTrendSummary() {
   `;
 }
 
+function metricPointsForWindow(data, metric, days) {
+  const valid = data
+    .map(row => ({ date: row.date, x: dateMs(row.date), y: toNumber(row[metric]), row }))
+    .filter(point => Number.isFinite(point.x) && Number.isFinite(point.y))
+    .sort((a, b) => a.x - b.x);
+  if (!valid.length || !days) return valid;
+  const end = valid[valid.length - 1].x;
+  const start = end - (days - 1) * 86400000;
+  return valid.filter(point => point.x >= start && point.x <= end);
+}
+
+function slopePerWeek(points) {
+  if (points.length < 2) return null;
+  const base = points[0].x;
+  const xs = points.map(point => (point.x - base) / 86400000);
+  const ys = points.map(point => point.y);
+  const xAvg = xs.reduce((sum, value) => sum + value, 0) / xs.length;
+  const yAvg = ys.reduce((sum, value) => sum + value, 0) / ys.length;
+  const denom = xs.reduce((sum, value) => sum + (value - xAvg) ** 2, 0);
+  if (!denom) return null;
+  const perDay = xs.reduce((sum, value, index) => sum + (value - xAvg) * (ys[index] - yAvg), 0) / denom;
+  return perDay * 7;
+}
+
+function movingAverageLatest(points, windowSize = 3) {
+  if (points.length < windowSize) return null;
+  const slice = points.slice(-windowSize);
+  return slice.reduce((sum, point) => sum + point.y, 0) / slice.length;
+}
+
+function latestZScore(points) {
+  if (points.length < 4) return null;
+  const previous = points.slice(0, -1);
+  const latest = points[points.length - 1];
+  const mean = previous.reduce((sum, point) => sum + point.y, 0) / previous.length;
+  const sd = Math.sqrt(previous.reduce((sum, point) => sum + (point.y - mean) ** 2, 0) / previous.length);
+  if (!sd) return null;
+  return (latest.y - mean) / sd;
+}
+
+function trendReversal(points) {
+  if (points.length < 6) return null;
+  const mid = Math.floor(points.length / 2);
+  const firstSlope = slopePerWeek(points.slice(0, mid + 1));
+  const recentSlope = slopePerWeek(points.slice(mid));
+  if (firstSlope === null || recentSlope === null) return null;
+  const threshold = 0.05;
+  if (Math.abs(firstSlope) < threshold || Math.abs(recentSlope) < threshold) return "Aydın reversal yoxdur";
+  if (Math.sign(firstSlope) !== Math.sign(recentSlope)) {
+    return `${firstSlope > 0 ? "Artım" : "Azalma"} trendindən ${recentSlope > 0 ? "artıma" : "azalmaya"} dönüş`;
+  }
+  return "Eyni istiqamətli trend";
+}
+
+function renderAdvancedTrends() {
+  const el = document.getElementById("advancedTrendPanel");
+  if (!el) return;
+  const data = getFilteredData();
+  const metric = state.metric;
+  const cfg = METRICS[metric];
+  const windows = [7, 14, 30].map(days => {
+    const points = metricPointsForWindow(data, metric, days);
+    const slope = slopePerWeek(points);
+    return { days, count: points.length, slope };
+  });
+  const points30 = metricPointsForWindow(data, metric, 30);
+  const ma3 = movingAverageLatest(points30, 3);
+  const ma5 = movingAverageLatest(points30, 5);
+  const z = latestZScore(points30);
+  const reversal = trendReversal(points30);
+  const anomalyTone = z === null ? "gray" : Math.abs(z) >= 2 ? "red" : Math.abs(z) >= 1.25 ? "orange" : "green";
+
+  el.innerHTML = `
+    <div class="advanced-card wide">
+      <span class="small muted">Regression slope</span>
+      <div class="slope-grid">
+        ${windows.map(item => `
+          <span>
+            <b>${item.slope === null ? "—" : `${item.slope > 0 ? "+" : ""}${format(item.slope, metric)}`}</b>
+            <em>${item.days} gün · ${cfg.unit}/həftə · ${item.count} ölçüm</em>
+          </span>
+        `).join("")}
+      </div>
+    </div>
+    <div class="advanced-card">
+      <span class="small muted">Moving average</span>
+      <b>${ma3 === null ? "—" : format(ma3, metric)} ${cfg.unit}</b>
+      <small>3 ölçüm orta${ma5 === null ? "" : ` · 5 ölçüm: ${format(ma5, metric)} ${cfg.unit}`}</small>
+    </div>
+    <div class="advanced-card">
+      <span class="small muted">Z-score anomaly</span>
+      <b><span class="pill ${anomalyTone}">${z === null ? "Data azdır" : `${z > 0 ? "+" : ""}${round(z, 2)}σ`}</span></b>
+      <small>${z !== null && Math.abs(z) >= 2 ? "Son dəyər əvvəlki paylanmadan kənara çıxır." : "Son dəyər ciddi statistik outlier deyil."}</small>
+    </div>
+    <div class="advanced-card">
+      <span class="small muted">Trend reversal</span>
+      <b>${reversal || "—"}</b>
+      <small>Son 30 gün iki hissəyə bölünərək müqayisə olunur.</small>
+    </div>
+  `;
+}
+
 function renderRiskScale({ type, value, status }) {
   if (type === "bmi") {
     const segments = [
@@ -858,6 +1079,13 @@ function detailMetric(label, value, unit = "") {
   return `<div class="detail-stat"><span>${label}</span><b>${value}</b> ${unit ? `<em class="small muted">${unit}</em>` : ""}</div>`;
 }
 
+function renderTagPills(tags = []) {
+  const clean = normalizeTags(tags);
+  return clean.length
+    ? `<span class="tag-list">${clean.map(tag => `<i>${escapeHtml(tag)}</i>`).join("")}</span>`
+    : "";
+}
+
 function renderMeasurementDrawer(row) {
   const bstat = bmiStatus(row.bmi);
   const fstat = bodyFatStatus(row.bodyFat, state.profile.sex);
@@ -876,6 +1104,7 @@ function renderMeasurementDrawer(row) {
       ${detailMetric("Bel", format(row.waist, "waist"), "cm")}
       ${detailMetric("Body age", format(row.bodyAge, "bodyAge"))}
     </div>
+    ${(row.note || row.tags?.length) ? `<div class="detail-note"><b>Ölçüm konteksti</b><br>${renderTagPills(row.tags)}${row.note ? `<p>${escapeHtml(row.note)}</p>` : ""}</div>` : ""}
     <div class="detail-note">
       <b>Status:</b> <span class="pill ${bstat.cls}">${bstat.label}</span>
       <span class="pill ${fstat.cls}">${fstat.label}</span>
@@ -921,6 +1150,9 @@ function tableCell(row, col) {
     waist: format(row.waist, "waist"),
     bmiStatus: `<span class="pill ${bstat.cls}">${bstat.label}</span>`,
     fatStatus: `<span class="pill ${fstat.cls}">${fstat.label}</span>`,
+    notes: row.note || row.tags?.length
+      ? `<div class="note-cell">${renderTagPills(row.tags)}${row.note ? `<small>${escapeHtml(row.note)}</small>` : ""}</div>`
+      : `<span class="small muted">—</span>`,
     actions: `
       <button type="button" data-detail="${escapeAttr(row.id)}">Details</button>
       <button type="button" data-edit="${escapeAttr(row.id)}">Edit</button>
@@ -1305,6 +1537,7 @@ function refreshAppAfterExternalState(message = "") {
   syncStateToControls();
   initFilters();
   resetForm();
+  resetEventForm();
   renderAll();
   if (message) showToast(message);
 }
@@ -1316,11 +1549,13 @@ function renderAll() {
   renderTargets();
   renderCharts();
   renderTrendSummary();
+  renderAdvancedTrends();
   renderStatusPanels();
   renderInsights();
   renderQuality();
   renderTable();
   renderHeatmap();
+  renderEvents();
   renderMini();
   syncReportDateControls();
   toggleReportCustomRange();
@@ -1342,7 +1577,9 @@ function getFormData() {
     visceralFat: toNumber(document.getElementById("visceralFat").value),
     bodyAge: toNumber(document.getElementById("bodyAge").value),
     waist: toNumber(document.getElementById("waist").value),
-    sourceNote: ""
+    sourceNote: "",
+    note: document.getElementById("rowNote").value,
+    tags: normalizeTags(document.getElementById("rowTags").value)
   };
   return enrich(sanitizeRow(row), height);
 }
@@ -1378,6 +1615,8 @@ function editRow(id) {
     const el = document.getElementById(key);
     if (el) el.value = row[key] ?? "";
   });
+  document.getElementById("rowNote").value = row.note || "";
+  document.getElementById("rowTags").value = (row.tags || []).join(", ");
   document.getElementById("height").value = round(state.height, 2);
   document.querySelector("#entryForm .primary").textContent = "Dəyişikliyi saxla";
   window.scrollTo({ top: document.getElementById("entryForm").getBoundingClientRect().top + window.scrollY - 90, behavior: "smooth" });
@@ -1460,13 +1699,13 @@ window.HealthMicroInteractions = {
 };
 
 function toCsv(data) {
-  const columns = ["date","session","kg","bodyFat","bodyWater","bm","bmi","bmiOriginal","visceralFat","bodyAge","fatMass","muscleMass","ffm","ffmi","waist"];
+  const columns = ["date","session","kg","bodyFat","bodyWater","bm","bmi","bmiOriginal","visceralFat","bodyAge","fatMass","muscleMass","ffm","ffmi","waist","note","tags"];
   const escape = value => {
     if (value === null || value === undefined) return "";
     const s = String(value);
     return /[",\n;]/.test(s) ? `"${s.replaceAll('"','""')}"` : s;
   };
-  return [columns.join(","), ...data.map(r => columns.map(c => escape(r[c])).join(","))].join("\n");
+  return [columns.join(","), ...data.map(r => columns.map(c => escape(c === "tags" ? (r.tags || []).join(";") : r[c])).join(","))].join("\n");
 }
 
 function download(filename, text, type = "text/plain") {
@@ -1509,6 +1748,8 @@ function wireEvents() {
   });
 
   document.getElementById("clearForm").addEventListener("click", resetForm);
+  document.getElementById("saveEvent").addEventListener("click", saveEventFromInputs);
+  document.getElementById("clearEventForm").addEventListener("click", resetEventForm);
   document.getElementById("saveTargets").addEventListener("click", saveTargetsFromInputs);
   document.getElementById("clearTargets").addEventListener("click", clearTargets);
   document.getElementById("generateReport").addEventListener("click", generateReport);
@@ -1521,6 +1762,9 @@ function wireEvents() {
     state.height = estimateHeightFromData(state.data);
     state.ignoredQuality = [];
     state.targets = normalizeTargets({});
+    state.events = [];
+    resetEventForm();
+    syncTargetInputs();
     resetForm();
     showToast("Panel sıfırlandı");
     withSuppressedCloudSync(() => renderAll());
@@ -1579,14 +1823,18 @@ function wireEvents() {
         const rows = Array.isArray(parsed) ? parsed : parsed.data;
         if (!Array.isArray(rows)) throw new Error("Invalid");
         backupCurrentState("before-import");
-        const cleanRows = rows.map(sanitizeRow).filter(row => row.date && row.kg !== null);
+        const cleanRows = rows.map(sanitizeRow).filter(row => row.date && toNumber(row.kg) !== null);
         state.height = normalizeHeight(parsed.height, estimateHeightFromData(cleanRows) || state.height);
         state.profile = normalizeProfile(parsed.profile || state.profile);
         state.trendMode = parsed.trendMode === "raw" ? "raw" : "enhanced";
         state.ignoredQuality = Array.isArray(parsed.ignoredQuality) ? parsed.ignoredQuality : [];
+        state.targets = normalizeTargets(parsed.targets);
+        state.events = normalizeEvents(parsed.events);
         document.getElementById("profileSex").value = state.profile.sex || "male";
         document.getElementById("profileAge").value = state.profile.age || "";
         document.getElementById("trendMode").value = state.trendMode || "enhanced";
+        syncTargetInputs();
+        resetEventForm();
         state.data = cleanRows.map(r => enrich(r, state.height));
         showToast("JSON import edildi");
         renderAll();
@@ -1646,6 +1894,7 @@ syncStateToControls();
 wireEvents();
 initFilters();
 resetForm();
+resetEventForm();
 renderAll();
 setAppReady();
 window.HealthFirebaseSync?.init?.();
