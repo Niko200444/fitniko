@@ -1,14 +1,21 @@
 "use strict";
 
 /*
- * Firebase Google Auth + Firestore continuous sync.
+ * Firebase Google Auth + Firestore smart two-way sync.
  * Uses Firebase compat SDK so the app can stay as classic scripts under file://.
+ *
+ * Sync strategy:
+ * 1) Do NOT push local data before the first Firestore check is finished.
+ * 2) If cloud document exists on first login/load, cloud data is loaded first.
+ * 3) If cloud document does not exist, local data is pushed as the initial cloud copy.
+ * 4) After the initial decision, normal two-way realtime sync continues.
  */
 
 (function () {
   const config = window.HEALTH_FIREBASE_CONFIG || {};
   const state = {
     initialized: false,
+    bootedAt: Date.now(),
     available: false,
     user: null,
     db: null,
@@ -21,7 +28,14 @@
     isOnline: navigator.onLine !== false,
     lastRemoteSavedAt: "",
     lastLocalPushSavedAt: "",
-    applyingRemote: false
+    lastAppliedRemoteSavedAt: "",
+    applyingRemote: false,
+
+    // Critical fix:
+    // The app renders and saves local data before Firebase finishes its first read.
+    // Without this flag, that fresh local/default snapshot can overwrite real cloud data.
+    initialCloudCheckDone: false,
+    initialCloudWriteStarted: false
   };
 
   function hasFirebaseConfig() {
@@ -64,8 +78,8 @@
     const user = state.user;
     setText("syncAccountName", user ? (user.displayName || "Google user") : "Google sync");
     setText("syncAccountEmail", user ? (user.email || "Google hesabı aktivdir") : "Daxil ol və data cihazlar arasında sync edilsin.");
-    setText("syncPanelStatus", user ? "Aktiv" : state.available ? "Login lazımdır" : "Local");
-    setText("syncLastSaved", shortDateTime(state.lastRemoteSavedAt || state.lastLocalPushSavedAt));
+    setText("syncPanelStatus", user ? (state.initialCloudCheckDone ? "Aktiv" : "Yoxlanır") : state.available ? "Login lazımdır" : "Local");
+    setText("syncLastSaved", shortDateTime(state.lastRemoteSavedAt || state.lastLocalPushSavedAt || state.lastAppliedRemoteSavedAt));
     setText("syncNetwork", state.isOnline ? "Online" : "Offline");
     setText("syncCache", persistenceText().replace("offline cache ", ""));
     setText("syncPending", String(pendingCount()));
@@ -85,8 +99,8 @@
   function syncVisualState(text = "") {
     const lower = String(text || statusText()).toLocaleLowerCase("az-AZ");
     let value = "idle";
-    if (lower.includes("yazılır")) value = "writing";
-    else if (lower.includes("retry") || lower.includes("növbədə")) value = "pending";
+    if (lower.includes("yazılır") || lower.includes("göndərilir")) value = "writing";
+    else if (lower.includes("retry") || lower.includes("növbədə") || lower.includes("gözləyir")) value = "pending";
     else if (lower.includes("cache")) value = "cache";
     else if (lower.includes("xəta")) value = "error";
     document.body.dataset.syncState = value;
@@ -120,6 +134,7 @@
     if (!hasFirebaseConfig()) return "Cloud: config yoxdur";
     if (typeof firebase === "undefined") return "Cloud: SDK yüklənmədi";
     if (!state.user) return `Cloud: Google login lazımdır · ${persistenceText()}`;
+    if (!state.initialCloudCheckDone) return `Cloud: data yoxlanır · ${network} · ${persistenceText()}`;
     if (state.pendingSnapshot) return `Cloud: növbədə · ${network} · ${persistenceText()}`;
     return `Cloud: ${state.user.displayName || state.user.email || "aktiv"} · ${network} · ${persistenceText()}`;
   }
@@ -134,33 +149,66 @@
       .doc(dashboardId);
   }
 
+  function parseDateMs(iso) {
+    const ms = Date.parse(iso || "");
+    return Number.isFinite(ms) ? ms : null;
+  }
+
+  function readLocalRawPayload() {
+    try {
+      return JSON.parse(safeStorageGet(STORAGE_KEY) || "{}");
+    } catch {
+      return {};
+    }
+  }
+
+  function localSavedAtMs() {
+    return parseDateMs(readLocalRawPayload().savedAt);
+  }
+
+  function normalizeCloudPayload(payload) {
+    return validateStoredStateShape(migrateStoredState(payload));
+  }
+
+  function sameSnapshotContent(a, b) {
+    const na = normalizeCloudPayload(a);
+    const nb = normalizeCloudPayload(b);
+    if (!na || !nb) return false;
+    return stateSignature(na) === stateSignature(nb);
+  }
+
   function remoteIsNewer(remote) {
     const local = parseStoredState(safeStorageGet(STORAGE_KEY));
-    const remoteTime = Date.parse(remote?.savedAt || "");
-    const localRaw = safeStorageGet(STORAGE_KEY);
-    let localSavedAt = "";
-    try {
-      localSavedAt = JSON.parse(localRaw || "{}").savedAt || "";
-    } catch {
-      localSavedAt = "";
-    }
-    const localTime = Date.parse(localSavedAt || "");
-    if (!Number.isFinite(remoteTime)) return false;
-    if (!local || !Number.isFinite(localTime)) return true;
+    const remoteTime = parseDateMs(remote?.savedAt);
+    const localTime = localSavedAtMs();
+    if (remoteTime === null) return false;
+    if (!local || localTime === null) return true;
     return remoteTime > localTime + 500;
   }
 
-  function applyRemote(payload) {
-    const migrated = validateStoredStateShape(migrateStoredState(payload));
-    if (!migrated) return;
+  function applyRemote(payload, message = "Google sync yeniləndi") {
+    const migrated = normalizeCloudPayload(payload);
+    if (!migrated) return false;
 
     state.applyingRemote = true;
-    withSuppressedCloudSync(() => {
-      backupCurrentState("before-cloud-sync");
-      applyLoadedState(migrated);
-      refreshAppAfterExternalState("Google sync yeniləndi");
-    });
-    state.applyingRemote = false;
+    try {
+      withSuppressedCloudSync(() => {
+        backupCurrentState("before-cloud-sync");
+        applyLoadedState(migrated);
+
+        // This is important: an old local/default pending snapshot must not be pushed
+        // after real cloud data has just been loaded.
+        state.pendingSnapshot = null;
+        state.lastAppliedRemoteSavedAt = payload?.savedAt || "";
+        state.lastRemoteSavedAt = payload?.savedAt || state.lastRemoteSavedAt;
+
+        refreshAppAfterExternalState(message);
+      });
+      return true;
+    } finally {
+      state.applyingRemote = false;
+      updateUi(message);
+    }
   }
 
   async function pushSnapshot(snapshot, { force = false } = {}) {
@@ -171,10 +219,13 @@
     state.pendingSnapshot = snapshot;
     updateUi(`Cloud: yazılır... · ${persistenceText()}`);
     await state.persistenceReady.catch(() => false);
+
     await ref.set({
       ...snapshot,
+      clientUpdatedAt: new Date().toISOString(),
       cloudUpdatedAt: firebase.firestore.FieldValue.serverTimestamp()
     }, { merge: true });
+
     state.lastLocalPushSavedAt = snapshot.savedAt;
     state.lastRemoteSavedAt = snapshot.savedAt;
     if (state.pendingSnapshot?.savedAt === snapshot.savedAt) state.pendingSnapshot = null;
@@ -184,6 +235,16 @@
 
   function scheduleSave(snapshot) {
     if (!state.user || !state.available) return;
+
+    // Critical fix:
+    // During the first cloud check, local saves are queued, not pushed.
+    // This prevents GitHub/new-device default local data from overwriting Firestore.
+    if (!state.initialCloudCheckDone) {
+      state.pendingSnapshot = snapshot;
+      updateUi(`Cloud: əvvəl data yoxlanır · ${persistenceText()}`);
+      return;
+    }
+
     clearTimeout(state.saveTimer);
     state.saveTimer = setTimeout(() => {
       pushSnapshot(snapshot).catch(error => {
@@ -199,11 +260,21 @@
       await signIn();
       return;
     }
+
+    // Manual button means: user explicitly wants the current local state in cloud.
+    state.initialCloudCheckDone = true;
     await pushSnapshot(stateSnapshot(), { force: true });
   }
 
   async function flushPendingSnapshot() {
     if (!state.pendingSnapshot || !state.user) return;
+
+    // Do not flush before the first cloud decision is made.
+    if (!state.initialCloudCheckDone) {
+      updateUi(`Cloud: pending saxlanıldı · əvvəl data yoxlanır`);
+      return;
+    }
+
     const snapshot = state.pendingSnapshot;
     try {
       await pushSnapshot(snapshot, { force: true });
@@ -213,33 +284,130 @@
     }
   }
 
+  async function handleInitialCloudSnapshot(snapshot) {
+    const fromCache = Boolean(snapshot.metadata?.fromCache);
+
+    // If browser is online and Firestore only says "missing" from cache,
+    // wait for the server-confirmed snapshot before pushing local data.
+    if (!snapshot.exists && fromCache && state.isOnline) {
+      updateUi(`Cloud: server təsdiqi gözlənir · ${persistenceText()}`);
+      return;
+    }
+
+    state.initialCloudCheckDone = true;
+
+    if (!snapshot.exists) {
+      if (state.initialCloudWriteStarted) return;
+      state.initialCloudWriteStarted = true;
+
+      updateUi(`Cloud: boşdur · local data göndərilir`);
+      pushSnapshot(state.pendingSnapshot || stateSnapshot(), { force: true }).catch(error => {
+        console.error("Initial cloud save failed", error);
+        updateUi("Cloud: ilk save xətası");
+      });
+      return;
+    }
+
+    const payload = snapshot.data();
+    const remoteTime = parseDateMs(payload?.savedAt);
+    const localTime = localSavedAtMs();
+    const localLooksCreatedDuringBoot = localTime !== null && localTime >= state.bootedAt - 5000;
+
+    state.lastRemoteSavedAt = payload?.savedAt || "";
+
+    // Ignore our own just-written echo.
+    if (payload?.savedAt && payload.savedAt === state.lastLocalPushSavedAt) {
+      updateUi(`Cloud: sync edildi · ${fromCache ? "cache" : "server"}`);
+      return;
+    }
+
+    // If local and remote have same content, no need to re-render or push.
+    if (sameSnapshotContent(payload, stateSnapshot())) {
+      state.pendingSnapshot = null;
+      updateUi(`Cloud: data eynidir · ${fromCache ? "cache" : "server"}`);
+      return;
+    }
+
+    // Cloud-first rule:
+    // On first login/load, if Firestore has a valid document, prefer Firestore.
+    // This fixes the GitHub Pages case where localStorage creates a fresh default snapshot.
+    if (remoteTime !== null && (localTime === null || remoteTime >= localTime - 500 || localLooksCreatedDuringBoot || state.pendingSnapshot)) {
+      applyRemote(payload, fromCache ? "Cloud cache yükləndi" : "Cloud data yükləndi");
+      return;
+    }
+
+    // Local is really newer and this is not just the initial default save.
+    // Ask once; this prevents silent overwrite in both directions.
+    const localLabel = shortDateTime(readLocalRawPayload().savedAt);
+    const cloudLabel = shortDateTime(payload?.savedAt);
+    const keepLocal = confirm(
+      "Cloud datası tapıldı, amma bu cihazdakı lokal data daha yeni görünür.\n\n" +
+      `Local: ${localLabel}\n` +
+      `Cloud: ${cloudLabel}\n\n` +
+      "OK = lokal datanı cloud-a göndər\n" +
+      "Cancel = cloud datasını yüklə"
+    );
+
+    if (keepLocal) {
+      await pushSnapshot(state.pendingSnapshot || stateSnapshot(), { force: true });
+    } else {
+      applyRemote(payload, "Cloud data yükləndi");
+    }
+  }
+
   async function subscribeToCloud() {
     await state.persistenceReady.catch(() => false);
     const ref = docRef();
     if (!ref) return;
     if (state.unsubscribe) state.unsubscribe();
 
+    state.initialCloudCheckDone = false;
+    state.initialCloudWriteStarted = false;
+    updateUi(`Cloud: data yoxlanır · ${persistenceText()}`);
+
     state.unsubscribe = ref.onSnapshot({ includeMetadataChanges: true }, snapshot => {
-      if (!snapshot.exists) {
-        pushSnapshot(stateSnapshot(), { force: true }).catch(error => {
-          console.error("Initial cloud save failed", error);
-          updateUi("Cloud: ilk save xətası");
+      if (!state.initialCloudCheckDone) {
+        handleInitialCloudSnapshot(snapshot).catch(error => {
+          console.error("Initial cloud resolution failed", error);
+          updateUi("Cloud: ilk oxuma xətası");
         });
         return;
       }
 
+      if (!snapshot.exists) {
+        updateUi(`Cloud: sənəd yoxdur · ${persistenceText()}`);
+        return;
+      }
+
       const payload = snapshot.data();
-      if (snapshot.metadata?.fromCache) updateUi(`Cloud: cache-dən oxunur · ${persistenceText()}`);
+      const fromCache = Boolean(snapshot.metadata?.fromCache);
+      if (fromCache) updateUi(`Cloud: cache-dən oxunur · ${persistenceText()}`);
+
       state.lastRemoteSavedAt = payload?.savedAt || "";
-      if (payload?.savedAt === state.lastLocalPushSavedAt) {
+
+      // Ignore metadata-only events and our own writes.
+      if (!snapshot.metadata?.hasPendingWrites && payload?.savedAt === state.lastLocalPushSavedAt) {
         updateUi("Cloud: sync edildi");
         return;
       }
-      if (remoteIsNewer(payload)) applyRemote(payload);
-      else pushSnapshot(stateSnapshot()).catch(error => {
-        console.error("Cloud catch-up failed", error);
-        updateUi("Cloud: sync xətası");
-      });
+
+      if (payload?.savedAt === state.lastAppliedRemoteSavedAt) {
+        updateUi("Cloud: data aktualdır");
+        return;
+      }
+
+      if (remoteIsNewer(payload)) {
+        applyRemote(payload, fromCache ? "Cloud cache yeniləndi" : "Cloud data yeniləndi");
+        return;
+      }
+
+      // After the initial cloud decision, local really can be newer.
+      // Push only if there is a queued local change; otherwise do not create a write loop.
+      if (state.pendingSnapshot && !snapshot.metadata?.hasPendingWrites) {
+        flushPendingSnapshot();
+      } else {
+        updateUi("Cloud: sync edildi");
+      }
     }, error => {
       console.error("Cloud listener failed", error);
       updateUi("Cloud: dinləmə xətası");
@@ -289,6 +457,9 @@
       state.unsubscribe();
       state.unsubscribe = null;
     }
+    state.initialCloudCheckDone = false;
+    state.initialCloudWriteStarted = false;
+    state.pendingSnapshot = null;
     if (state.auth) await state.auth.signOut();
   }
 
@@ -320,15 +491,25 @@
 
     state.auth.onAuthStateChanged(async user => {
       state.user = user || null;
+
       if (state.unsubscribe) {
         state.unsubscribe();
         state.unsubscribe = null;
       }
+
+      state.initialCloudCheckDone = false;
+      state.initialCloudWriteStarted = false;
+      state.lastRemoteSavedAt = "";
+      state.lastAppliedRemoteSavedAt = "";
+
       updateUi();
+
       if (state.user) {
         await state.persistenceReady.catch(() => false);
         subscribeToCloud();
-        flushPendingSnapshot();
+      } else {
+        state.pendingSnapshot = null;
+        updateUi();
       }
     });
   }
