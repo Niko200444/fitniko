@@ -20,7 +20,7 @@ const METRICS = {
   ffm: { label: "FFM", unit: "kg", goodDown: false, decimals: 2 },
   ffmi: { label: "FFMI", unit: "kg/m²", goodDown: false, decimals: 2 },
   bodyWater: { label: "Bədən suyu", unit: "%", goodDown: false, decimals: 1 },
-  bm: { label: "BM göstəricisi", unit: "", goodDown: false, decimals: 1 },
+  bm: { label: "BM göstəricisi", unit: "%", goodDown: false, decimals: 1 },
   bodyAge: { label: "Body age", unit: "", goodDown: true, decimals: 0 }
 };
 
@@ -231,6 +231,9 @@ function enrich(row, height = 1.79) {
   }
   if ((r.fatMass === null || r.fatMass === undefined) && r.kg && r.bodyFat !== null) {
     r.fatMass = round(r.kg * r.bodyFat / 100, 4);
+  }
+  if ((r.muscleMass === null || r.muscleMass === undefined) && r.kg && r.bm !== null && r.bm >= 0 && r.bm <= 100) {
+    r.muscleMass = round(r.kg * r.bm / 100, 4);
   }
   if ((r.ffm === null || r.ffm === undefined) && r.kg && r.fatMass !== null) {
     r.ffm = round(r.kg - r.fatMass, 4);
