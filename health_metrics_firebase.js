@@ -177,6 +177,24 @@
     return stateSignature(na) === stateSignature(nb);
   }
 
+  function activeTargetCountInSnapshot(snapshot) {
+    const targets = snapshot?.targets || {};
+    return Object.values(targets).filter(value => value !== null && value !== undefined && value !== "").length;
+  }
+
+  function userDataCount(payload) {
+    const normalized = normalizeCloudPayload(payload);
+    if (!normalized) return 0;
+    return (normalized.data?.length || 0)
+      + (normalized.events?.length || 0)
+      + activeTargetCountInSnapshot(normalized)
+      + (normalized.ignoredQuality?.length || 0);
+  }
+
+  function isEmptyLocalSnapshot(payload = readLocalRawPayload()) {
+    return userDataCount(payload) === 0;
+  }
+
   function remoteIsNewer(remote) {
     const local = parseStoredState(safeStorageGet(STORAGE_KEY));
     const remoteTime = parseDateMs(remote?.savedAt);
@@ -261,9 +279,23 @@
       return;
     }
 
+    const snapshot = stateSnapshot();
+    if (isEmptyLocalSnapshot(snapshot)) {
+      const allowEmptyPush = confirm(
+        "Bu cihazdakı lokal data boş görünür.\n\n" +
+        "Boş datanı cloud-a göndərmək cloud tərəfdəki ölçümləri silə bilər.\n\n" +
+        "OK = yenə də boş datanı cloud-a göndər\n" +
+        "Cancel = göndərmə"
+      );
+      if (!allowEmptyPush) {
+        updateUi("Cloud: boş local push ləğv edildi");
+        return;
+      }
+    }
+
     // Manual button means: user explicitly wants the current local state in cloud.
     state.initialCloudCheckDone = true;
-    await pushSnapshot(stateSnapshot(), { force: true });
+    await pushSnapshot(snapshot, { force: true });
   }
 
   async function flushPendingSnapshot() {
@@ -328,6 +360,20 @@
       return;
     }
 
+    const localRaw = readLocalRawPayload();
+    const localUserDataCount = userDataCount(localRaw);
+    const cloudUserDataCount = userDataCount(payload);
+    const pendingUserDataCount = state.pendingSnapshot ? userDataCount(state.pendingSnapshot) : null;
+
+    // Empty-local guard:
+    // A fresh page render can create a newer empty local snapshot. It must never
+    // overwrite a cloud document that already has real measurements/events/targets.
+    if (cloudUserDataCount > 0 && (localUserDataCount === 0 || pendingUserDataCount === 0)) {
+      state.pendingSnapshot = null;
+      applyRemote(payload, fromCache ? "Cloud cache qorundu" : "Cloud data qorundu və yükləndi");
+      return;
+    }
+
     // Cloud-first rule:
     // On first login/load, if Firestore has a valid document, prefer Firestore.
     // This fixes the GitHub Pages case where localStorage creates a fresh default snapshot.
@@ -344,7 +390,7 @@
       "Cloud datası tapıldı, amma bu cihazdakı lokal data daha yeni görünür.\n\n" +
       `Local: ${localLabel}\n` +
       `Cloud: ${cloudLabel}\n\n` +
-      "OK = lokal datanı cloud-a göndər\n" +
+      "OK = bu cihazdakı lokal datanı cloud-a göndər\n" +
       "Cancel = cloud datasını yüklə"
     );
 
