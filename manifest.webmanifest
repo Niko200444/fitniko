@@ -1,0 +1,11 @@
+{
+  "name": "Health Metrics Dashboard",
+  "short_name": "Health Metrics",
+  "description": "Google sync-ready body composition and health metrics dashboard.",
+  "start_url": "./health_metrics_interactive_panel_v2.1.html",
+  "display": "standalone",
+  "background_color": "#f5f8fb",
+  "theme_color": "#2f8f89",
+  "lang": "az",
+  "icons": []
+}

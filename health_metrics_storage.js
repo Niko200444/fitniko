@@ -1,0 +1,207 @@
+"use strict";
+
+/*
+ * Health Metrics storage
+ * Owns localStorage IO plus migration and schema validation. The UI layer calls
+ * loadData/saveData, while this layer keeps legacy exports compatible.
+ */
+
+const STORAGE_KEY = "medical-health-dashboard-v2";
+const STORAGE_BACKUP_KEY = `${STORAGE_KEY}:backup`;
+const STORAGE_SIGNATURE_KEY = `${STORAGE_KEY}:signature`;
+const STORAGE_VERSION = 6;
+let suppressCloudSync = false;
+
+function safeStorageGet(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeStorageSet(key, value) {
+  try {
+    localStorage.setItem(key, value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeIgnoredQuality(value) {
+  if (!Array.isArray(value)) return [];
+  return Array.from(new Set(value.map(item => sanitizeText(item, 120)).filter(Boolean)));
+}
+
+function normalizeTargets(value) {
+  const source = value && typeof value === "object" ? value : {};
+  const kg = toNumber(source.kg);
+  const bodyFatMin = toNumber(source.bodyFatMin);
+  const bodyFatMax = toNumber(source.bodyFatMax);
+  const waist = toNumber(source.waist);
+  return {
+    kg: kg && kg > 25 && kg < 350 ? kg : null,
+    bodyFatMin: bodyFatMin !== null && bodyFatMin >= 2 && bodyFatMin <= 70 ? bodyFatMin : null,
+    bodyFatMax: bodyFatMax !== null && bodyFatMax >= 2 && bodyFatMax <= 70 ? bodyFatMax : null,
+    waist: waist && waist > 35 && waist < 220 ? waist : null
+  };
+}
+
+function migrateStoredState(parsed) {
+  const legacyArray = Array.isArray(parsed);
+  const payload = legacyArray ? { version: 1, data: parsed } : { ...(parsed || {}) };
+  const version = Number.isFinite(Number(payload.version)) ? Number(payload.version) : 1;
+
+  if (version < 2) {
+    payload.profile = normalizeProfile(payload.profile);
+  }
+  if (version < 3) {
+    payload.trendMode = payload.trendMode === "raw" ? "raw" : "enhanced";
+  }
+  if (version < 4) {
+    payload.ignoredQuality = normalizeIgnoredQuality(payload.ignoredQuality);
+  }
+  if (version < 6) {
+    payload.targets = normalizeTargets(payload.targets);
+  }
+
+  payload.version = STORAGE_VERSION;
+  return payload;
+}
+
+function validateStoredStateShape(payload) {
+  if (!payload || typeof payload !== "object") return null;
+  const rows = Array.isArray(payload.data) ? payload.data : [];
+  if (!rows.length) return null;
+
+  const cleanRows = rows
+    .map(sanitizeRow)
+    .filter(row => row.date && row.kg !== null);
+  if (!cleanRows.length) return null;
+
+  const height = normalizeHeight(payload.height, estimateHeightFromData(cleanRows));
+  return {
+    version: STORAGE_VERSION,
+    data: cleanRows.map(row => enrich(row, height)),
+    height,
+    profile: normalizeProfile(payload.profile),
+    trendMode: payload.trendMode === "raw" ? "raw" : "enhanced",
+    ignoredQuality: normalizeIgnoredQuality(payload.ignoredQuality),
+    targets: normalizeTargets(payload.targets)
+  };
+}
+
+function stateSnapshot() {
+  return {
+    version: STORAGE_VERSION,
+    savedAt: new Date().toISOString(),
+    data: state.data.map(sanitizeRow).map(row => enrich(row, state.height)),
+    height: state.height,
+    profile: normalizeProfile(state.profile),
+    trendMode: state.trendMode === "raw" ? "raw" : "enhanced",
+    ignoredQuality: normalizeIgnoredQuality(state.ignoredQuality),
+    targets: normalizeTargets(state.targets)
+  };
+}
+
+function stateSignature(snapshot) {
+  return JSON.stringify({
+    data: snapshot.data,
+    height: snapshot.height,
+    profile: snapshot.profile,
+    trendMode: snapshot.trendMode,
+    ignoredQuality: snapshot.ignoredQuality,
+    targets: snapshot.targets
+  });
+}
+
+function withSuppressedCloudSync(callback) {
+  const previous = suppressCloudSync;
+  suppressCloudSync = true;
+  try {
+    return callback();
+  } finally {
+    suppressCloudSync = previous;
+  }
+}
+
+function parseStoredState(saved) {
+  if (!saved) return null;
+  try {
+    const parsed = JSON.parse(saved);
+    return validateStoredStateShape(migrateStoredState(parsed));
+  } catch {
+    return null;
+  }
+}
+
+function backupCurrentState(reason = "auto") {
+  const current = safeStorageGet(STORAGE_KEY);
+  if (parseStoredState(current)) {
+    safeStorageSet(STORAGE_BACKUP_KEY, current);
+    return;
+  }
+  safeStorageSet(STORAGE_BACKUP_KEY, JSON.stringify({ ...stateSnapshot(), backupReason: reason }));
+}
+
+function clearLocalDashboardCache() {
+  try {
+    localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem(STORAGE_BACKUP_KEY);
+    localStorage.removeItem(STORAGE_SIGNATURE_KEY);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function applyLoadedState(loaded) {
+  state.data = loaded.data;
+  state.height = loaded.height;
+  state.profile = loaded.profile;
+  state.trendMode = loaded.trendMode;
+  state.ignoredQuality = normalizeIgnoredQuality(loaded.ignoredQuality);
+  state.targets = normalizeTargets(loaded.targets);
+}
+
+function loadData() {
+  const primary = parseStoredState(safeStorageGet(STORAGE_KEY));
+  const backup = parseStoredState(safeStorageGet(STORAGE_BACKUP_KEY));
+  if (primary || backup) {
+    applyLoadedState(primary || backup);
+  } else {
+    state.data = cloneInitial().map(sanitizeRow);
+    state.height = estimateHeightFromData(state.data);
+    state.profile = normalizeProfile(state.profile);
+    state.ignoredQuality = [];
+    state.targets = normalizeTargets(state.targets);
+  }
+  state.data = state.data.map(r => enrich(r, state.height));
+  document.getElementById("height").value = round(state.height, 2);
+  document.getElementById("profileSex").value = state.profile.sex || "male";
+  document.getElementById("profileAge").value = state.profile.age || "";
+  document.getElementById("trendMode").value = state.trendMode || "enhanced";
+}
+
+function saveData() {
+  const snapshot = stateSnapshot();
+  const signature = stateSignature(snapshot);
+  if (safeStorageGet(STORAGE_SIGNATURE_KEY) === signature) return true;
+
+  const previous = safeStorageGet(STORAGE_KEY);
+  if (parseStoredState(previous)) safeStorageSet(STORAGE_BACKUP_KEY, previous);
+
+  window.HealthMicroInteractions?.markSave?.("saving");
+  const saved = safeStorageSet(STORAGE_KEY, JSON.stringify(snapshot));
+  if (saved) {
+    safeStorageSet(STORAGE_SIGNATURE_KEY, signature);
+    if (!suppressCloudSync && window.HealthFirebaseSync?.scheduleSave) {
+      window.HealthFirebaseSync.scheduleSave(snapshot);
+    }
+    window.HealthMicroInteractions?.markSave?.("saved");
+  } else {
+    window.HealthMicroInteractions?.markSave?.("error");
+  }
+  return saved;
+}
