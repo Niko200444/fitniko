@@ -70,15 +70,28 @@ function migrateStoredState(parsed) {
   return payload;
 }
 
+const BUNDLED_SEED_IDS = new Set([
+  "xl-4","xl-5","xl-6","xl-7","xl-8","xl-9","xl-10","xl-11","xl-12","xl-13","xl-14",
+  "xl-15","xl-16","xl-17","xl-18","xl-19","xl-20","xl-21","xl-22","xl-23","xl-25"
+]);
+
+function isBundledSeedRows(rows) {
+  if (!Array.isArray(rows) || rows.length < BUNDLED_SEED_IDS.size) return false;
+  const ids = rows.map(row => String(row?.id || ""));
+  return ids.every(id => BUNDLED_SEED_IDS.has(id)) && BUNDLED_SEED_IDS.size === new Set(ids).size;
+}
+
 function validateStoredStateShape(payload) {
   if (!payload || typeof payload !== "object") return null;
   const rows = Array.isArray(payload.data) ? payload.data : [];
-  if (!rows.length) return null;
+
+  if (isBundledSeedRows(rows)) {
+    return null;
+  }
 
   const cleanRows = rows
     .map(sanitizeRow)
     .filter(row => row.date && row.kg !== null);
-  if (!cleanRows.length) return null;
 
   const height = normalizeHeight(payload.height, estimateHeightFromData(cleanRows));
   return {
@@ -156,6 +169,28 @@ function clearLocalDashboardCache() {
   }
 }
 
+function rawContainsBundledSeed(raw) {
+  if (!raw) return false;
+  try {
+    const parsed = JSON.parse(raw);
+    const rows = Array.isArray(parsed) ? parsed : parsed?.data;
+    return isBundledSeedRows(rows);
+  } catch {
+    return false;
+  }
+}
+
+function clearBundledSeedCache(primaryRaw, backupRaw) {
+  if (!rawContainsBundledSeed(primaryRaw) && !rawContainsBundledSeed(backupRaw)) return;
+  try {
+    if (rawContainsBundledSeed(primaryRaw)) localStorage.removeItem(STORAGE_KEY);
+    if (rawContainsBundledSeed(backupRaw)) localStorage.removeItem(STORAGE_BACKUP_KEY);
+    localStorage.removeItem(STORAGE_SIGNATURE_KEY);
+  } catch {
+    // localStorage can be unavailable in private contexts; empty runtime state still works.
+  }
+}
+
 function applyLoadedState(loaded) {
   state.data = loaded.data;
   state.height = loaded.height;
@@ -166,12 +201,15 @@ function applyLoadedState(loaded) {
 }
 
 function loadData() {
-  const primary = parseStoredState(safeStorageGet(STORAGE_KEY));
-  const backup = parseStoredState(safeStorageGet(STORAGE_BACKUP_KEY));
+  const rawPrimary = safeStorageGet(STORAGE_KEY);
+  const rawBackup = safeStorageGet(STORAGE_BACKUP_KEY);
+  const primary = parseStoredState(rawPrimary);
+  const backup = parseStoredState(rawBackup);
   if (primary || backup) {
     applyLoadedState(primary || backup);
   } else {
-    state.data = cloneInitial().map(sanitizeRow);
+    clearBundledSeedCache(rawPrimary, rawBackup);
+    state.data = [];
     state.height = estimateHeightFromData(state.data);
     state.profile = normalizeProfile(state.profile);
     state.ignoredQuality = [];

@@ -1514,13 +1514,16 @@ function wireEvents() {
   document.getElementById("generateReport").addEventListener("click", generateReport);
   document.getElementById("reportPeriod").addEventListener("change", toggleReportCustomRange);
   document.getElementById("resetData").addEventListener("click", () => {
-    if (!confirm("Bütün lokal dəyişikliklər silinsin və Excel datasına qayıdılsın?")) return;
-    backupCurrentState("before-reset");
-    state.data = cloneInitial().map(sanitizeRow);
+    if (!confirm("Bu cihazdakı lokal dashboard datası sıfırlansın? Cloud datası silinməyəcək.")) return;
+    backupCurrentState("before-empty-reset");
+    clearLocalDashboardCache();
+    state.data = [];
     state.height = estimateHeightFromData(state.data);
+    state.ignoredQuality = [];
+    state.targets = normalizeTargets({});
     resetForm();
-    showToast("Excel datası bərpa edildi");
-    renderAll();
+    showToast("Panel sıfırlandı");
+    withSuppressedCloudSync(() => renderAll());
   });
 
   ["fromDate", "toDate", "sessionFilter", "metricSelect", "trendMode", "profileSex", "profileAge"].forEach(id => {
