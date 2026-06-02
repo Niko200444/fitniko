@@ -30,6 +30,7 @@
     lastLocalPushSavedAt: "",
     lastAppliedRemoteSavedAt: "",
     applyingRemote: false,
+    emptyCloudPromptOpen: false,
 
     // Critical fix:
     // The app renders and saves local data before Firebase finishes its first read.
@@ -195,6 +196,49 @@
     return userDataCount(payload) === 0;
   }
 
+  function shouldProtectCloudFromEmptyLocal(remotePayload) {
+    const cloudUserDataCount = userDataCount(remotePayload);
+    if (cloudUserDataCount <= 0) return false;
+    const localUserDataCount = userDataCount(readLocalRawPayload());
+    const pendingUserDataCount = state.pendingSnapshot ? userDataCount(state.pendingSnapshot) : null;
+    return localUserDataCount === 0 || pendingUserDataCount === 0;
+  }
+
+  function shouldProtectLocalFromEmptyCloud(remotePayload) {
+    if (userDataCount(remotePayload) !== 0) return false;
+    const localUserDataCount = userDataCount(readLocalRawPayload());
+    const pendingUserDataCount = state.pendingSnapshot ? userDataCount(state.pendingSnapshot) : 0;
+    return localUserDataCount > 0 || pendingUserDataCount > 0;
+  }
+
+  async function resolveEmptyCloudAgainstLocal(remotePayload) {
+    if (!shouldProtectLocalFromEmptyCloud(remotePayload)) return false;
+    if (state.emptyCloudPromptOpen) return true;
+
+    state.emptyCloudPromptOpen = true;
+    try {
+      const localLabel = shortDateTime(readLocalRawPayload().savedAt);
+      const cloudLabel = shortDateTime(remotePayload?.savedAt);
+      const keepLocal = confirm(
+        "Cloud datası boş görünür, amma bu cihazda lokal ölçüm datası var.\n\n" +
+        `Local: ${localLabel}\n` +
+        `Cloud: ${cloudLabel}\n\n` +
+        "OK = lokal datanı cloud-a göndər\n" +
+        "Cancel = cloud-un boş datasını yüklə"
+      );
+
+      if (keepLocal) {
+        await pushSnapshot(state.pendingSnapshot || stateSnapshot(), { force: true });
+      } else {
+        state.pendingSnapshot = null;
+        applyRemote(remotePayload, "Cloud boş datası yükləndi");
+      }
+      return true;
+    } finally {
+      state.emptyCloudPromptOpen = false;
+    }
+  }
+
   function remoteIsNewer(remote) {
     const local = parseStoredState(safeStorageGet(STORAGE_KEY));
     const remoteTime = parseDateMs(remote?.savedAt);
@@ -319,9 +363,10 @@
   async function handleInitialCloudSnapshot(snapshot) {
     const fromCache = Boolean(snapshot.metadata?.fromCache);
 
-    // If browser is online and Firestore only says "missing" from cache,
-    // wait for the server-confirmed snapshot before pushing local data.
-    if (!snapshot.exists && fromCache && state.isOnline) {
+    // If browser is online, do not make the first cloud/local decision from
+    // Firestore's offline cache. A stale cached empty document can otherwise
+    // make a fresh empty local snapshot look newer than real server data.
+    if (fromCache && state.isOnline && !snapshot.metadata?.hasPendingWrites) {
       updateUi(`Cloud: server təsdiqi gözlənir · ${persistenceText()}`);
       return;
     }
@@ -330,10 +375,16 @@
 
     if (!snapshot.exists) {
       if (state.initialCloudWriteStarted) return;
+      const initialSnapshot = state.pendingSnapshot || stateSnapshot();
+      if (isEmptyLocalSnapshot(initialSnapshot)) {
+        state.pendingSnapshot = null;
+        updateUi(`Cloud: serverdə data yoxdur · lokal da boşdur`);
+        return;
+      }
       state.initialCloudWriteStarted = true;
 
       updateUi(`Cloud: boşdur · local data göndərilir`);
-      pushSnapshot(state.pendingSnapshot || stateSnapshot(), { force: true }).catch(error => {
+      pushSnapshot(initialSnapshot, { force: true }).catch(error => {
         console.error("Initial cloud save failed", error);
         updateUi("Cloud: ilk save xətası");
       });
@@ -360,19 +411,16 @@
       return;
     }
 
-    const localRaw = readLocalRawPayload();
-    const localUserDataCount = userDataCount(localRaw);
-    const cloudUserDataCount = userDataCount(payload);
-    const pendingUserDataCount = state.pendingSnapshot ? userDataCount(state.pendingSnapshot) : null;
-
     // Empty-local guard:
     // A fresh page render can create a newer empty local snapshot. It must never
     // overwrite a cloud document that already has real measurements/events/targets.
-    if (cloudUserDataCount > 0 && (localUserDataCount === 0 || pendingUserDataCount === 0)) {
+    if (shouldProtectCloudFromEmptyLocal(payload)) {
       state.pendingSnapshot = null;
       applyRemote(payload, fromCache ? "Cloud cache qorundu" : "Cloud data qorundu və yükləndi");
       return;
     }
+
+    if (await resolveEmptyCloudAgainstLocal(payload)) return;
 
     // Cloud-first rule:
     // On first login/load, if Firestore has a valid document, prefer Firestore.
@@ -439,6 +487,20 @@
 
       if (payload?.savedAt === state.lastAppliedRemoteSavedAt) {
         updateUi("Cloud: data aktualdır");
+        return;
+      }
+
+      if (shouldProtectCloudFromEmptyLocal(payload)) {
+        state.pendingSnapshot = null;
+        applyRemote(payload, fromCache ? "Cloud cache qorundu" : "Cloud data qorundu və yükləndi");
+        return;
+      }
+
+      if (shouldProtectLocalFromEmptyCloud(payload)) {
+        resolveEmptyCloudAgainstLocal(payload).catch(error => {
+          console.error("Empty cloud resolution failed", error);
+          updateUi("Cloud: boş cloud qərarı xətası");
+        });
         return;
       }
 
